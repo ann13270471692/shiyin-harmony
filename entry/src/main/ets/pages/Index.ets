@@ -1,4 +1,5 @@
 import { common } from '@kit.AbilityKit';
+import { http } from '@kit.NetworkKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { PlayerEngine, RepeatMode } from '../playback/PlayerEngine';
@@ -85,6 +86,15 @@ struct Index {
     });
     this.browser.addListener(() => {
       this.servers = this.browser.servers.slice();
+      // mDNS 发现了服务器但还没连：自动连上，推送通道才有机会跑
+      if (this.downloader.host.length === 0 && !this.connecting && this.servers.length > 0) {
+        this.connecting = true;
+        this.connectServer(this.servers[0]).then(() => {
+          this.connecting = false;
+        }).catch(() => {
+          this.connecting = false;
+        });
+      }
     });
     this.downloader.addListener(() => {
       this.dlProgress = this.downloader.progressText;
@@ -98,6 +108,7 @@ struct Index {
     });
     this.library.refresh(ctx);
     this.browser.start(ctx);
+    this.loadLastServer();
     this.downloader.setMtimeFile(`${ctx.filesDir}/remote-mtimes.json`);
     this.downloader.setDeletedFile(`${ctx.filesDir}/deleted-songs.json`);
     this.downloader.loadMtimes();
@@ -1057,6 +1068,55 @@ struct Index {
     }
   }
 
+  // 回到前台时再领一次推送：中途被熄屏/切后台打断的下载能续上
+  onPageShow(): void {
+    this.checkPushQueue();
+  }
+
+  private connecting: boolean = false;
+
+  private lastServerPath(): string | null {
+    if (this.ctx === null) {
+      return null;
+    }
+    return `${this.ctx.filesDir}/last-server.json`;
+  }
+
+  private saveLastServer(s: ServerEntry): void {
+    const p = this.lastServerPath();
+    if (p === null) {
+      return;
+    }
+    try {
+      const fh = fs.openSync(p,
+        fs.OpenMode.WRITE_ONLY | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      try {
+        fs.writeSync(fh.fd, JSON.stringify({ host: s.host, port: s.port }));
+      } finally {
+        fs.closeSync(fh);
+      }
+    } catch (e) {
+      // 写不进去就算了，下次连上还存
+    }
+  }
+
+  private loadLastServer(): void {
+    const p = this.lastServerPath();
+    if (p === null || !fs.accessSync(p)) {
+      return;
+    }
+    try {
+      const obj = JSON.parse(fs.readTextSync(p)) as Record<string, Object>;
+      const host = obj['host'] as string;
+      const port = obj['port'] as number;
+      if (typeof host === 'string' && host.length > 0 && typeof port === 'number' && port > 0) {
+        this.connectServer(new ServerEntry(host, host, port));
+      }
+    } catch (e) {
+      // 存坏了就当没有
+    }
+  }
+
   private async connectServer(s: ServerEntry): Promise<void> {
     if (this.ctx === null) {
       return;
@@ -1071,9 +1131,11 @@ struct Index {
       this.refreshSongs();
       this.connectedServer = `${s.host}:${s.port}`;
       this.connectedEntry = s;
+      this.saveLastServer(s);
       this.showServers = false;   // 连上就把服务器卡片收起，把位置留给歌曲列表
       this.dlProgress = '';
       this.selected = [];   // 连上后一首一首自己点，不再一次选中几千首
+      this.checkPushQueue();   // 推送通道：电脑排过队的歌自动领下来
     } catch (e) {
       this.dlProgress = '连接失败：检查 IP、防火墙与同步服务器窗口';
     }
@@ -1099,6 +1161,120 @@ struct Index {
       }
     } else {
       this.selected = this.selected.filter((n: string) => n !== name);
+    }
+  }
+
+  // 推送通道：连上服务器后领取电脑排进 push-queue.json 的歌，自动下载音频+歌词，
+  // 下完调 /push-ack 销账。电脑加歌不用再碰手机。
+  private pushRunning: boolean = false;
+
+  private localHave(f: RemoteFile, dir: string): boolean {
+    try {
+      const st = fs.statSync(`${dir}/${f.name}`);
+      return st.size === f.size;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  private async checkPushQueue(): Promise<void> {
+    if (this.ctx === null || this.pushRunning || this.downloader.host.length === 0) {
+      return;
+    }
+    this.pushRunning = true;
+    try {
+      let names: string[] = [];
+      const q = http.createHttp();
+      try {
+        const resp = await q.request(
+          `http://${this.downloader.host}:${this.downloader.port}/push-queue.json`,
+          {
+            method: http.RequestMethod.GET,
+            expectDataType: http.HttpDataType.STRING,
+            connectTimeout: 8000,
+            readTimeout: 15000
+          });
+        if (resp.responseCode === 200) {
+          const arr = JSON.parse(resp.result as string) as string[];
+          if (Array.isArray(arr)) {
+            names = arr;
+          }
+        }
+      } finally {
+        q.destroy();
+      }
+      if (names.length === 0) {
+        return;
+      }
+      let files = this.remoteFiles;
+      let missing = 0;
+      for (const n of names) {
+        if (!files.some((f: RemoteFile) => f.name === n)) {
+          missing++;
+        }
+      }
+      if (missing > 0) {
+        // 清单还是旧的（电脑刚加的歌）：重拉一次
+        files = await this.downloader.fetchManifest();
+        this.remoteFiles = files;
+        this.syncFileStates();
+        this.refreshSongs();
+      }
+      const byName: Map<string, RemoteFile> = new Map();
+      for (const f of files) {
+        byName.set(f.name, f);
+      }
+      const chosen: RemoteFile[] = [];
+      const dir0 = this.library.musicDir(this.ctx);
+      for (const n of names) {
+        const f = byName.get(n);
+        if (f && !this.localHave(f, dir0)) {
+          chosen.push(f);
+        }
+        const stem = n.replace(/\.(mp3|m4a|aac|flac|wav|alac)$/i, '');
+        const lrc = byName.get(stem + '.lrc');
+        if (lrc && !this.localHave(lrc, dir0)) {
+          chosen.push(lrc);
+        }
+      }
+      if (chosen.length === 0) {
+        // 队列里的歌本地都齐了（或清单里没有）：直接销账，别留着占队列
+        const ack0 = http.createHttp();
+        try {
+          await ack0.request(
+            `http://${this.downloader.host}:${this.downloader.port}/push-ack?names=` +
+            encodeURIComponent(names.join(',')),
+            { method: http.RequestMethod.GET, connectTimeout: 8000, readTimeout: 15000 });
+        } finally {
+          ack0.destroy();
+        }
+        return;
+      }
+      const dir = this.library.musicDir(this.ctx);
+      this.dlActive = true;
+      this.dlProgress = `推送领取 ${names.length} 首，自动下载…`;
+      await this.downloader.downloadAll(chosen, dir);
+      this.dlActive = false;
+      this.downloader.scanLocal(dir);
+      this.downloader.markStale(this.remoteFiles, dir);
+      this.syncFileStates();
+      this.refreshSongs();
+      await this.library.refresh(this.ctx);
+      const ack = http.createHttp();
+      try {
+        await ack.request(
+          `http://${this.downloader.host}:${this.downloader.port}/push-ack?names=` +
+          encodeURIComponent(names.join(',')),
+          { method: http.RequestMethod.GET, connectTimeout: 8000, readTimeout: 15000 });
+      } finally {
+        ack.destroy();
+      }
+      this.dlProgress = `推送完成：${names.length} 首已入库`;
+    } catch (e) {
+      this.dlActive = false;
+      this.dlProgress = '推送领取失败，下次启动会再试';
+    } finally {
+      this.pushRunning = false;
     }
   }
 
