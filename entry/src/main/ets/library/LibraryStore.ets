@@ -105,21 +105,24 @@ export class LibraryStore {
   }
 
   private static async probeDuration(path: string): Promise<number> {
-    let file: fs.File | null = null;
     try {
-      const extractor = await media.createAVMetadataExtractor();
-      file = fs.openSync(path, fs.OpenMode.READ_ONLY);
-      extractor.fdSrc = { fd: file.fd };
-      const meta = await extractor.fetchMetadata();
-      await extractor.release();
-      const d = parseInt(meta.duration ?? '0', 10);
-      return Number.isNaN(d) ? 0 : d;
+      const file: fs.File = await fs.open(path, fs.OpenMode.READ_ONLY);
+      try {
+        const extractor: media.AVMetadataExtractor = await media.createAVMetadataExtractor();
+        try {
+          const source: media.AVFileDescriptor = { fd: file.fd };
+          extractor.fdSrc = source;
+          const meta: media.AVMetadata = await extractor.fetchMetadata();
+          const d: number = parseInt(meta.duration ?? '0', 10);
+          return Number.isNaN(d) ? 0 : d;
+        } finally {
+          await extractor.release();
+        }
+      } finally {
+        await fs.close(file);
+      }
     } catch (e) {
       return 0;
-    } finally {
-      if (file !== null) {
-        fs.closeSync(file);
-      }
     }
   }
 }
