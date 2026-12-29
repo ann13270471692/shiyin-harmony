@@ -21,6 +21,34 @@ const SUB: string = '#9A9AA4';
 const DIM: string = '#5C5C66';
 const ACCENT: string = '#FF9F0A';
 
+class TrackDataSource implements IDataSource {
+  private tracks: Track[] = [];
+  private listeners: Set<DataChangeListener> = new Set<DataChangeListener>();
+
+  totalCount(): number {
+    return this.tracks.length;
+  }
+
+  getData(index: number): Track {
+    return this.tracks[index];
+  }
+
+  registerDataChangeListener(listener: DataChangeListener): void {
+    this.listeners.add(listener);
+  }
+
+  unregisterDataChangeListener(listener: DataChangeListener): void {
+    this.listeners.delete(listener);
+  }
+
+  reload(tracks: Track[]): void {
+    this.tracks = tracks;
+    this.listeners.forEach((listener: DataChangeListener) => {
+      listener.onDataReloaded();
+    });
+  }
+}
+
 @Entry
 @Component
 struct Index {
@@ -64,6 +92,7 @@ struct Index {
 
   private engine: PlayerEngine = PlayerEngine.shared();
   private library: LibraryStore = LibraryStore.shared();
+  private trackSource: TrackDataSource = new TrackDataSource();
   private browser: SyncBrowser = SyncBrowser.shared();
   private downloader: SyncDownloader = new SyncDownloader();
   // 当前连着的服务器，「刷新」按钮直接重新读它的清单
@@ -75,6 +104,11 @@ struct Index {
   private timerId: number = -1;
   private ctx: common.UIAbilityContext | null = null;
 
+  private syncLibrary(): void {
+    this.libTracks = this.library.tracks.slice();
+    this.trackSource.reload(this.libTracks);
+  }
+
   aboutToAppear(): void {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
     this.ctx = ctx;
@@ -82,7 +116,7 @@ struct Index {
       this.syncEngine();
     });
     this.library.addListener(() => {
-      this.libTracks = this.library.tracks.slice();
+      this.syncLibrary();
     });
     this.browser.addListener(() => {
       this.servers = this.browser.servers.slice();
@@ -114,7 +148,7 @@ struct Index {
     this.downloader.loadMtimes();
     this.downloader.scanLocal(this.library.musicDir(ctx));
     this.syncFileStates();
-    this.libTracks = this.library.tracks.slice();
+    this.syncLibrary();
     this.servers = this.browser.servers.slice();
     // 100ms 心跳：进度条与歌词按墙钟插值平滑走
     this.timerId = setInterval(() => {
@@ -323,7 +357,6 @@ struct Index {
     this.downloader.scanLocal(this.library.musicDir(this.ctx));
     this.syncFileStates();
     this.refreshSongs();
-    this.libTracks = this.library.tracks.slice();
     this.toast(ok ? '已从手机删除，电脑上的文件保留' : '删除失败');
   }
 
@@ -481,7 +514,7 @@ struct Index {
         }.justifyContent(FlexAlign.Center).layoutWeight(1)
       } else {
         List({ space: 6 }) {
-          ForEach(this.libTracks, (t: Track) => {
+          LazyForEach(this.trackSource, (t: Track) => {
             ListItem() {
               Row({ space: 12 }) {
                 Stack() {
@@ -534,7 +567,7 @@ struct Index {
                   this.confirmDelete(t);
                 })
             )
-          }, (t: Track) => t.path)
+          }, (t: Track) => `${t.path}|${t.durationMs}`)
         }
         .padding({ left: 12, right: 12 })
         .layoutWeight(1)

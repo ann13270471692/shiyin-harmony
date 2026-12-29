@@ -325,7 +325,7 @@ export class SyncDownloader {
         // ignore
       }
     }
-    const file = fs.openSync(partPath, fs.OpenMode.WRITE_ONLY | fs.OpenMode.CREATE | fs.OpenMode.APPEND);
+    const file: fs.File = await fs.open(partPath, fs.OpenMode.WRITE_ONLY | fs.OpenMode.CREATE | fs.OpenMode.APPEND);
     try {
       while (have < f.size) {
         if (this.cancelRequested) {
@@ -358,19 +358,22 @@ export class SyncDownloader {
           throw new Error(`segment ${have} failed`);
         }
         if (serverFull) {
-          fs.truncateSync(file.fd, 0);
+          await fs.truncate(file.fd, 0);
           have = 0;
         }
-        fs.writeSync(file.fd, body);
-        have += body.byteLength;
         if (body.byteLength === 0) {
           break;
         }
+        const written: number = await fs.write(file.fd, body);
+        if (written !== body.byteLength) {
+          throw new Error(`incomplete write ${written}/${body.byteLength}`);
+        }
+        have += written;
         this.progressText = `${f.name} ${(have / 1048576).toFixed(1)}/${(f.size / 1048576).toFixed(1)}MB`;
         this.notify();
       }
     } finally {
-      fs.closeSync(file);
+      await fs.close(file);
     }
     if (have < f.size) {
       throw new Error(`incomplete ${have}/${f.size}`);
